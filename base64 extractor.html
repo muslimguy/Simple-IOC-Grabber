@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pdf ioc scanner</title>
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#12151a; --fg:#d7dbe0; --dim:#7d8794; --line:#232830;
+    --accent:#4ea1ff; --ok:#3ddc97; --warn:#ffb454; --err:#ff6b6b; --mag:#c792ea;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;padding:24px 18px 70px;background:var(--bg);color:var(--fg);
+    font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  .wrap{max-width:1000px;margin:0 auto}
+  h1{font-size:16px;font-weight:600;margin:0 0 2px;letter-spacing:.02em}
+  .sub{font-size:11.5px;color:var(--dim);margin-bottom:16px;line-height:1.6}
+  .drop{
+    border:1px dashed var(--line);border-radius:8px;padding:26px 14px;text-align:center;
+    cursor:pointer;transition:.15s;background:var(--panel);
+  }
+  .drop:hover,.drop.over{border-color:var(--accent);background:#151a21}
+  .drop-t{font-size:13px;margin-top:8px}
+  .drop-s{font-size:11px;color:var(--dim);margin-top:3px}
+  .lnk{color:var(--accent);text-decoration:underline}
+  .ctl{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin:14px 0 6px;font-size:11.5px;color:var(--dim)}
+  .ctl label{display:flex;align-items:center;gap:6px;cursor:pointer}
+  .ctl input[type=number]{width:82px;padding:3px 6px;font:inherit;font-size:11.5px;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:4px}
+  .btn{
+    font:inherit;font-size:11.5px;padding:5px 11px;border-radius:4px;cursor:pointer;
+    background:var(--panel);color:var(--fg);border:1px solid var(--line);
+  }
+  .btn:hover{background:#1b212a;border-color:#333c48}
+  .btn.primary{background:#123a63;border-color:#1d5c9c;color:#cfe6ff}
+  .btn.primary:hover{background:#164a7e}
+  .btn:disabled{opacity:.4;cursor:default}
+  .push{margin-left:auto}
+  #prog{display:none;margin:14px 0 4px;font-size:12px;white-space:pre}
+  #prog .bar{color:var(--accent)}
+  #prog .pct{color:var(--warn)}
+  #prog .lbl{color:var(--dim)}
+  #stats{display:none;flex-wrap:wrap;gap:7px;margin:12px 0}
+  .chip{font-size:11px;padding:2px 8px;border-radius:3px;border:1px solid var(--line);background:var(--panel);color:var(--dim)}
+  .chip.hi{color:var(--err);border-color:#4a2528;background:#1c1214}
+  .chip.ok{color:var(--ok);border-color:#1e4034;background:#0f1a16}
+  #actions{display:none;gap:8px;margin:12px 0}
+  #report{
+    display:none;background:var(--panel);border:1px solid var(--line);border-radius:6px;
+    padding:14px;font-size:11.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word;
+    max-height:900px;overflow:auto;margin:0;
+  }
+  .hd{color:var(--accent)}
+  .sec{color:var(--mag);font-weight:600}
+  .sum{color:var(--warn)}
+  .err{color:var(--err)}
+  .fine{color:var(--dim)}
+  .note{font-size:11px;color:var(--dim);margin-top:10px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>pdf ioc scanner</h1>
+  <div class="sub">Layered extraction and pattern audit for PDFs: string harvest, stream inflation, text-layer recovery, literal / port / TLD / IP / extension corpora, structural key audit, scoring. Local only.</div>
+
+  <div id="drop" class="drop">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="opacity:.5">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5-5 5 5"/><path d="M12 5v12"/>
+    </svg>
+    <div class="drop-t">Drop a .pdf here or <span class="lnk">browse</span></div>
+    <div class="drop-s">analysed in memory, never uploaded</div>
+    <input type="file" id="file" accept=".pdf,application/pdf" hidden>
+  </div>
+
+  <div class="ctl">
+    <label>text cap <input type="number" id="cap" value="96" min="4" max="512" step="4"> MB</label>
+    <label><input type="checkbox" id="optDeep" checked> deep inflate</label>
+    <label><input type="checkbox" id="optRaw" checked> raw pass</label>
+    <button class="btn push" id="clear">clear</button>
+  </div>
+
+  <div id="prog"><span class="bar"></span> <span class="pct"></span>  <span class="lbl"></span></div>
+  <div id="stats"></div>
+  <div id="actions">
+    <button class="btn primary" id="dl">save report .txt</button>
+    <button class="btn" id="cp">copy report</button>
+  </div>
+  <pre id="report"></pre>
+  <div class="note">Steps that shelled out to external binaries are handled differently here: qpdf / mutool become direct FlateDecode inflation plus a text-operator pass, and QR decoding is reported as unavailable rather than executed.</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var drop = $('drop'), fileInput = $('file');
+  var STEP = 0, TOTAL = 17, REPORT = [], running = false;
+
+  /* ================= corpus ================= */
+  var LITERALS = [
+    'javascript:', '/JavaScript', '/JS', '/OpenAction', '/AA', '/Launch', '/EmbeddedFile',
+    '/Filespec', '/SubmitForm', '/ImportData', '/GoToR', '/GoToE', '/URI', '/RichMedia',
+    '/XFA', '/AcroForm', '/ObjStm', '/Encrypt', '/Rendition', '/Collab', '/Sound', '/Movie',
+    '/3D', '/Producer', '/Creator', '/ModDate', '/CreationDate',
+    'eval(', 'unescape(', 'decodeURIComponent(', 'String.fromCharCode(',
+    'app.alert', 'app.launchURL', 'this.submitForm', 'this.exportDataObject',
+    'this.importDataObject', 'this.getField', 'this.URL', 'util.streamFromString',
+    'util.stringFromStream', 'XMLHttpRequest', 'ActiveXObject', 'ADBE.crypto',
+    'powershell', 'pwsh', 'cmd.exe', '/bin/sh', '/bin/bash', 'wscript', 'cscript', 'mshta',
+    'rundll32', 'regsvr32', 'certutil', 'bitsadmin', 'Invoke-Expression', '-EncodedCommand',
+    '169.254.169.254', '100.100.100.200', '192.0.0.192', 'fd00:ec2::254',
+    'metadata.google.internal', 'pastebin.com', 'transfer.sh', 'ngrok', 'webhook.site',
+    'requestbin', 'hookbin', 'pipedream', 'burpcollaborator', 'oast.fun', 'oast.pro',
+    'interact.sh', 'canarytokens', 'dnslog', 'dropbox.com', 'drive.google.com', 'mega.nz',
+    'anonfiles', 'file.io', '0x0.st', 't.me', 'wa.me', 'bit.ly', 'tinyurl.com', 'rb.gy',
+    'cutt.ly', 'is.gd', 't.ly', 'Canva', 'canva.com', 'Figma', 'Skia', 'Chromium',
+    'wkhtmltopdf', 'ReportLab', 'iText', 'TCPDF', 'FPDF', 'Ghostscript', 'pdf-lib',
+    'pdfmake', 'LibreOffice', 'Adobe', 'Quartz', 'Microsoft Print to PDF', 'base64',
+    'data:image', 'blob:', 'file://', 'smb://', 'ldap://'
+  ];
+
+  var IPRE = [
+    '\\b\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b192\\.168\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b172\\.(1[6-9]|2[0-9]|3[01])\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b127(\\.\\d{1,3}){3}\\b',
+    '\\b169\\.254\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b0\\.0\\.0\\.0\\b', '\\b255\\.255\\.255\\.255\\b',
+    '\\b192\\.0\\.(0|2)\\.\\d{1,3}\\b',
+    '\\b19[89]\\.18\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b22[34-9]\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b24[0-9]\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b2[5-9][0-9]\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b',
+    '\\b169\\.254\\.169\\.254\\b', '\\b169\\.254\\.170\\.2\\b',
+    '\\b100\\.100\\.100\\.200\\b', '\\b192\\.0\\.0\\.192\\b', '\\bfd00:ec2::254\\b',
+    '\\b\\d{1,3}(\\.\\d{1,3}){3}:\\d{1,5}\\b',
+    '\\[[0-9a-fA-F:]{2,39}\\]:\\d{1,5}',
+    'https?://\\d{1,3}(\\.\\d{1,3}){3}(:\\d{1,5})?',
+    'https?://\\[\\s*[0-9a-fA-F:]+\\s*\\]?',
+    '([a-fA-F0-9]{1,4}:){7}[a-fA-F0-9]{1,4}',
+    '([a-fA-F0-9]{1,4}:){1,7}:',
+    'fe80:([a-fA-F0-9]{0,4}:){0,6}[a-fA-F0-9]{0,4}',
+    'f[cd][a-fA-F0-9]{2}:([a-fA-F0-9]{0,4}:){0,6}[a-fA-F0-9]{0,4}',
+    '::1\\b', '\\b0x[0-9a-fA-F]{8}\\b', '\\b[0-9]{8,10}\\b',
+    '\\b0[0-7]{1,3}\\.0[0-7]{1,3}\\.0[0-7]{1,3}\\.0[0-7]{1,3}\\b',
+    '\\b\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}\\b',
+    '([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}'
+  ];
+
+  var REGEXES = [
+    'https?://[^/\\s()<>"]+', 'ftp://[^/\\s()<>"]+', 'wss?://[^/\\s()<>"]+',
+    '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}',
+    '[A-Za-z0-9+/]{40,}={0,2}', '[0-9a-fA-F]{32}', '[0-9a-fA-F]{40}',
+    '[0-9a-fA-F]{64}', '0x[0-9a-fA-F]{40}', 'bc1[a-z0-9]{25,62}',
+    '/[A-Za-z]*Decode', '\\\\u00[0-9a-fA-F]{2}', '\\\\x[0-9a-fA-F]{2}',
+    '%u[0-9a-fA-F]{4}', '[xX][nN]--[a-z0-9-]{4,}'
+  ];
+
+  var EXT = ('exe com bat cmd scr pif msi msp mst cpl gadget vb vbs vbe js jse ws wsf wsh wsc ps1 ps1xml ps2 psc1 psc2 msh msh1 msh2 inf reg rgs sct shb lnk url ' +
+    'dll ocx drv sys scr ax tlb olb xll ' +
+    'jar class war ear apk ipa appx appxbundle msix msixbundle deb rpm dmg pkg mpkg appimage snap flatpak ' +
+    'hta htc html htm xhtml shtml mht mhtml svg xml xsl xslt xsd dtd ' +
+    'zip rar 7z tar gz tgz bz2 tbz xz txz z zst lz lzma lzo cab arj ace zoo cpio iso img bin nrg mdf mds vhd vhdx vmdk vdi qcow qcow2 ova ovf hdd pvm ' +
+    'pdf doc docx docm dot dotx dotm xls xlsx xlsm xlsb xlt xltx xltm ppt pptx pptm pps ppsx ppsm pot potx potm odt ods odp ott ots otp rtf txt csv tsv md markdown tex latex pages numbers key epub mobi azw azw3 fb2 djvu chm hlp ' +
+    'jpg jpeg jpe jfif png gif bmp dib tif tiff webp avif heic heif jxl jp2 j2k psd psb ai eps cdr xcf raw cr2 cr3 nef arw dng orf rw2 sr2 raf pef svg svgz ico icns cur ' +
+    'mp3 mp2 m4a aac flac wav ogg oga opus wma aiff aif amr ape midi mid ' +
+    'mp4 m4v mkv avi mov wmv flv webm mpg mpeg mpe m2v 3gp 3g2 ogv ts mts m2ts vob rm rmvb asf divx ' +
+    'srt vtt ass ssa sub idx ' +
+    'py pyc pyo pyw pyi rb rbw pl pm t php php3 php4 php5 phtml phar asp aspx ascx asmx ashx asax axd config cs vb fs cpp cxx cc h hpp hxx c java kt kts scala go rs swift m mm lua r jl hs erl ex exs clj cljs dart nim zig v sv vhd sol ' +
+    'sql db sqlite sqlite3 mdb accdb dbf mdf ldf ndf frm myd myi ibd parquet avro orc ' +
+    'json jsonl ndjson yaml yml toml ini cfg conf config properties env prop plist manifest lock ' +
+    'pem crt cer der pfx p12 p7b p7c key pub gpg asc sig p8 jks keystore csr ' +
+    'log out err trace dump core crash tmp temp bak backup old orig swp swo sav cache ' +
+    'woff woff2 ttf ttc otf eot fon fnt ' +
+    'pyz egg whl gem nupkg vsix crx xpi ' +
+    'torrent magnet ed2k m3u m3u8 pls cue nfo sfv md5 sha1 sha256 onion b64 hex').split(/\s+/).filter(Boolean);
+
+  var RISKY = ('exe com bat cmd scr pif msi msp cpl vbs vbe js jse wsf wsh ps1 jar hta lnk apk dll xll').split(' ');
+
+  var TLD_EXTRA = ('com net org edu gov mil int arpa info biz name pro mobi asia tel travel jobs cat aero coop museum post ' +
+    'io co ai dev app xyz me ly sh gg to cc tv fm am is it ws nu la vg tk ml ga cf gq su ' +
+    'onion bit libre crypto nft wallet blockchain top site online store shop live link click cloud zip mov ' +
+    'one studio agency digital tech space fun icu buzz monster cyou rest surf bar cfd sbs quest bond lol ' +
+    'autos beauty hair makeup skin mom boats homes yachts casa wiki work men loan download stream racing party ' +
+    'review win bid date trade webcam science gdn wang xin ren club vip art design ink host press website ' +
+    'life world today zone city academy expert tools services solutions support systems network community center ' +
+    'company management consulting productions ventures holdings capital finance financial fund investments money ' +
+    'exchange market markets business enterprise industries international group team global ooo inc llc ltd gmbh ' +
+    'sarl ag nv bv plc ngo ong page blog news media video audio photo images pics gallery graphics email ' +
+    'chat social directory domains hosting server code software computer technology engineering build construction ' +
+    'repair cleaning care health clinic dental pharmacy fitness coach training education school university institute ' +
+    'courses study research law legal accountant tax audit insurance bank broker mortgage loans credit creditcard ' +
+    'cards pay payment cash sale deals discount cheap free gratis moscow spb msk tatar by kz ua az ge ' +
+    'kg md tj tm uz lt lv ee pl cz sk hu ro bg rs hr si ba mk al gr cy mt pt es ad mc sm va li ' +
+    'lu be ch at dk se no fi fo gl sj ax nl ie im je jm tt bb bs bz ky bm tc ai dm gd kn ' +
+    'lc vc ms aw cw sx bq sr gy py uy ar cl pe bo ec ve pa cr gt hn sv ni mx br do ht cu pr vi').split(/\s+/).filter(Boolean);
+
+  var TLD = new Set(TLD_EXTRA);
+  (function () {
+    for (var a = 97; a <= 122; a++) for (var b = 97; b <= 122; b++) TLD.add(String.fromCharCode(a) + String.fromCharCode(b));
+  })();
+
+  var LIT_RE = new RegExp(LITERALS.map(esc).join('|'), 'gi');
+  var EXT_RE = new RegExp('\\.(' + EXT.join('|') + ')(?![a-z0-9])', 'gi');
+  var DBL_RE = /\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|gif|txt|csv|zip|rar)\s*\.\s*(exe|scr|com|bat|cmd|js|jse|vbs|vbe|ps1|jar|hta|lnk|msi|pif|apk|svg|html?|zip|rar|7z)(?![a-z0-9])/gi;
+  var EMB_RE = /\/(F|UF|Desc)\s*\([^)]{1,120}\)/g;
+  var DOM_RE = /[a-z0-9._-]{2,63}\.[a-z]{2,12}\b/gi;
+  var PORT_RE = /[:=](\d{1,5})(?![0-9])/g;
+
+  function esc(s) { return s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&'); }
+
+  /* ================= sha256 ================= */
+  var KC = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+
+  function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+
+  function sha256(bytes) {
+    var H = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+    var l = bytes.length;
+    var padded = (((l + 9) + 63) >> 6) << 6;
+    var buf = new Uint8Array(padded);
+    buf.set(bytes);
+    buf[l] = 0x80;
+    var dv = new DataView(buf.buffer);
+    var bits = l * 8;
+    dv.setUint32(padded - 8, Math.floor(bits / 4294967296));
+    dv.setUint32(padded - 4, bits >>> 0);
+    var w = new Uint32Array(64);
+    for (var off = 0; off < padded; off += 64) {
+      for (var i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+      for (var j = 16; j < 64; j++) {
+        var s0 = rotr(w[j-15],7) ^ rotr(w[j-15],18) ^ (w[j-15] >>> 3);
+        var s1 = rotr(w[j-2],17) ^ rotr(w[j-2],19) ^ (w[j-2] >>> 10);
+        w[j] = (w[j-16] + s0 + w[j-7] + s1) >>> 0;
+      }
+      var a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+      for (var k = 0; k < 64; k++) {
+        var S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (h + S1 + ch + KC[k] + w[k]) >>> 0;
+        var S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+        var mj = (a & b) ^ (a & c) ^ (b & c);
+        var t2 = (S0 + mj) >>> 0;
+        h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+      }
+      H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0;
+      H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;
+    }
+    var out = '';
+    for (var n = 0; n < 8; n++) out += ('00000000' + H[n].toString(16)).slice(-8);
+    return out;
+  }
+
+  /* ================= helpers ================= */
+  function tick() { return new Promise(function (r) { setTimeout(r, 0); }); }
+
+  function prog(label) {
+    STEP++;
+    var p = Math.min(100, Math.round(STEP * 100 / TOTAL));
+    var n = Math.floor(p * 25 / 100);
+    $('prog').querySelector('.bar').textContent = '[' + '#'.repeat(n) + '.'.repeat(25 - n) + ']';
+    $('prog').querySelector('.pct').textContent = String(p).padStart(3, ' ') + '%';
+    $('prog').querySelector('.lbl').textContent = label;
+  }
+
+  function log(s) { REPORT.push(s === undefined ? '' : s); }
+
+  function harvest8(buf, min) {
+    var parts = [], start = -1, i, c;
+    for (i = 0; i <= buf.length; i++) {
+      c = i < buf.length ? buf[i] : 0;
+      if (c >= 32 && c < 127) { if (start < 0) start = i; }
+      else { if (start >= 0 && i - start >= min) parts.push(latin1(buf.subarray(start, i))); start = -1; }
+    }
+    return parts;
+  }
+
+  function harvest16(buf, le, min) {
+    var parts = [], cur = [], i, a, b, hi, lo;
+    for (i = 0; i + 1 < buf.length; i += 2) {
+      a = buf[i]; b = buf[i + 1];
+      hi = le ? b : a; lo = le ? a : b;
+      if (hi === 0 && lo >= 32 && lo < 127) cur.push(lo);
+      else { if (cur.length >= min) parts.push(String.fromCharCode.apply(null, cur)); cur = []; }
+    }
+    if (cur.length >= min) parts.push(String.fromCharCode.apply(null, cur));
+    return parts;
+  }
+
+  function latin1(u8) {
+    var s = '', CH = 8192;
+    for (var i = 0; i < u8.length; i += CH) s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+    return s;
+  }
+
+  function countMap(text, re, cap) {
+    var m = Object.create(null), x, n = 0;
+    re.lastIndex = 0;
+    while ((x = re.exec(text)) !== null) {
+      var k = x[0].toLowerCase();
+      m[k] = (m[k] || 0) + 1;
+      if (++n >= cap) break;
+      if (x[0] === '') re.lastIndex++;
+    }
+    return m;
+  }
+
+  function rank(map, limit) {
+    return Object.keys(map).sort(function (a, b) { return map[b] - map[a]; }).slice(0, limit || 400)
+      .map(function (k) { return String(map[k]).padStart(6, ' ') + '  ' + k; });
+  }
+
+  function isV4(s) {
+    var p = s.split('.');
+    if (p.length !== 4) return false;
+    for (var i = 0; i < 4; i++) {
+      if (p[i] === '' || p[i].length > 3 || +p[i] > 255) return false;
+      if (p[i].length > 1 && p[i][0] === '0') return false;
+    }
+    return true;
+  }
+
+  function classify(s) {
+    var p = s.split('.').map(Number);
+    if (p[0] === 127) return 'LOOPBACK';
+    if (p[0] === 10) return 'PRIVATE';
+    if (p[0] === 192 && p[1] === 168) return 'PRIVATE';
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return 'PRIVATE';
+    if (p[0] === 169 && p[1] === 254) return 'LINKLOCAL';
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return 'CGNAT';
+    if (p[0] === 0 || p[0] >= 224) return 'RESERVED';
+    return 'PUBLIC';
+  }
+
+  /* ================= inflate ================= */
+  function inflateCapped(bytes, fmt, cap, timeout) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var timer = setTimeout(function () { if (!done) { done = true; resolve(null); } }, timeout || 4000);
+      (async function () {
+        try {
+          var ds = new DecompressionStream(fmt);
+          var reader = new Blob([bytes]).stream().pipeThrough(ds).getReader();
+          var chunks = [], total = 0;
+          for (;;) {
+            var r = await reader.read();
+            if (r.done) break;
+            chunks.push(r.value);
+            total += r.value.length;
+            if (total >= cap) { try { await reader.cancel(); } catch (e) {} break; }
+          }
+          var out = new Uint8Array(total), off = 0;
+          for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+          if (!done) { done = true; clearTimeout(timer); resolve(out); }
+        } catch (e) {
+          if (!done) { done = true; clearTimeout(timer); resolve(null); }
+        }
+      })();
+    });
+  }
+
+  function findStreams(buf) {
+    var out = [], i = 0, needle = [0x73,0x74,0x72,0x65,0x61,0x6d];
+    while (i < buf.length - 6 && out.length < 4000) {
+      if (buf[i] === 115 && buf[i+1] === 116 && buf[i+2] === 114 && buf[i+3] === 101 && buf[i+4] === 97 && buf[i+5] === 109) {
+        var s = i + 6;
+        if (buf[s] === 13) s++;
+        if (buf[s] === 10) s++;
+        var e = i + 6, tail = [0x65,0x6e,0x64,0x73,0x74,0x72,0x65,0x61,0x6d];
+        var found = -1;
+        for (var j = s; j < buf.length - 9; j++) {
+          if (buf[j] === 101 && buf[j+1] === 110 && buf[j+2] === 100 && buf[j+3] === 115 &&
+              buf[j+4] === 116 && buf[j+5] === 114 && buf[j+6] === 101 && buf[j+7] === 97 && buf[j+8] === 109) { found = j; break; }
+        }
+        if (found < 0) break;
+        out.push(buf.subarray(s, found));
+        i = found + 9;
+      } else i++;
+    }
+    return out;
+  }
+
+  /* text operators from content streams */
+  function textLayer(streams) {
+    var out = [], re = /\((?:\\.|[^()\\])*\)/g;
+    for (var i = 0; i < streams.length; i++) {
+      var s = streams[i];
+      if (s.indexOf('Tj') < 0 && s.indexOf('TJ') < 0 && s.indexOf('BT') < 0) continue;
+      var m;
+      re.lastIndex = 0;
+      while ((m = re.exec(s)) !== null && out.length < 200000) {
+        out.push(m[0].slice(1, -1)
+          .replace(/\\([nrtbf])/g, function (_, c) { return ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' })[c]; })
+          .replace(/\\([0-7]{1,3})/g, function (_, o) { return String.fromCharCode(parseInt(o, 8)); })
+          .replace(/\\(.)/g, '$1'));
+      }
+    }
+    return out.join('\n');
+  }
+
+  /* ================= main ================= */
+  async function run(file) {
+    if (running) return;
+    running = true;
+    STEP = 0; REPORT = [];
+    $('report').textContent = '';
+    $('report').style.display = 'none';
+    $('stats').style.display = 'none';
+    $('actions').style.display = 'none';
+    $('prog').style.display = 'block';
+
+    var capMB = Math.max(4, Math.min(512, parseInt($('cap').value, 10) || 96));
+    var CAP = capMB * 1000000;
+    var deep = $('optDeep').checked, rawPass = $('optRaw').checked;
+
+    try {
+      var buf = new Uint8Array(await file.arrayBuffer());
+      var name = file.name || 'target.pdf';
+
+      prog('hashing target');
+      await tick();
+      log('=== TARGET: ' + name + ' ===');
+      log('size: ' + buf.length + ' bytes');
+      log('sha256: ' + sha256(buf));
+      log('');
+
+      var isPdf = latin1(buf.subarray(0, 5)) === '%PDF-';
+      if (!isPdf) log('note: no %PDF- header, scanning as raw bytes');
+
+      prog('harvesting raw strings (8/16-bit)');
+      await tick();
+      var chunks = harvest8(buf, 4).concat(harvest16(buf, true, 4), harvest16(buf, false, 4));
+      var total = 0, kept = [];
+      for (var i = 0; i < chunks.length; i++) {
+        kept.push(chunks[i]);
+        total += chunks[i].length;
+        if (total > CAP) break;
+      }
+      var rawStrings = kept.join('\n');
+      log('strings harvested: ' + kept.length + ' runs / ' + rawStrings.length + ' chars');
+
+      prog('inflating flate streams');
+      await tick();
+      var streams = [], inflated = [];
+      if (deep) {
+        var found = findStreams(buf);
+        for (var s = 0; s < found.length; s++) {
+          var dec = await inflateCapped(found[s], 'deflate', 8 * 1000000, 4000);
+          if (!dec) dec = await inflateCapped(found[s], 'deflate-raw', 8 * 1000000, 4000);
+          if (dec && dec.length) inflated.push(latin1(dec));
+          if (s % 40 === 0) await tick();
+        }
+        streams = inflated;
+      }
+      log('streams seen: ' + (deep ? findStreams(buf).length : 0) + ' / inflated: ' + inflated.length);
+
+      prog('extracting text layer');
+      await tick();
+      var text = deep ? textLayer(streams) : '';
+      log('text layer chars: ' + text.length);
+
+      prog('assembling corpus');
+      await tick();
+      var all = rawStrings + '\n' + text + '\n' + streams.join('\n');
+      if (rawPass) all += '\n' + latin1(buf);
+      if (all.length > CAP) all = all.slice(0, CAP);
+      var rawPdf = latin1(buf.subarray(0, Math.min(buf.length, 24 * 1000000)));
+      log('corpus chars: ' + all.length);
+      log('');
+
+      prog('matching literals');
+      await tick();
+      log('[1] literals');
+      var lits = countMap(all, LIT_RE, 200000);
+      log(rank(lits, 400).join('\n') || '(none)');
+      log('');
+
+      prog('matching ports');
+      await tick();
+      log('[2] ports (top 400)');
+      var ports = Object.create(null), pm, pn = 0;
+      PORT_RE.lastIndex = 0;
+      while ((pm = PORT_RE.exec(all)) !== null && pn < 400000) {
+        var pv = +pm[1];
+        if (pv >= 1 && pv <= 65535) { ports[pv] = (ports[pv] || 0) + 1; pn++; }
+      }
+      log(rank(ports, 400).join('\n') || '(none)');
+      log('');
+
+      prog('matching urls / blobs');
+      await tick();
+      log('[3] urls/blobs/hex');
+      var blobSet = new Set();
+      for (var r = 0; r < REGEXES.length; r++) {
+        var rr = new RegExp(REGEXES[r], 'g'), rm;
+        while ((rm = rr.exec(all)) !== null && blobSet.size < 40000) {
+          blobSet.add(rm[0]);
+          if (rm[0] === '') rr.lastIndex++;
+        }
+      }
+      log(Array.from(blobSet).sort().join('\n') || '(none)');
+      log('');
+
+      prog('matching ip patterns');
+      await tick();
+      log('[4] IP patterns (grouped, counts)');
+      var ipMap = Object.create(null), ipTotal = 0;
+      for (var q = 0; q < IPRE.length; q++) {
+        var ir = new RegExp(IPRE[q], 'g'), im;
+        while ((im = ir.exec(all)) !== null) { ipMap[im[0]] = (ipMap[im[0]] || 0) + 1; ipTotal++; if (im[0] === '') ir.lastIndex++; }
+      }
+      log(rank(ipMap, 500).join('\n') || '(none)');
+      log('');
+      log('[4b] IP shapes by class');
+      function ac(re) { var x = new RegExp(re, 'g'); return (all.match(x) || []).length; }
+      log('private 10/8     ' + ac('\\b10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b'));
+      log('private 192.168  ' + ac('\\b192\\.168\\.'));
+      log('private 172.16/12 ' + ac('\\b172\\.(1[6-9]|2[0-9]|3[01])\\.'));
+      log('loopback         ' + ac('\\b127\\.'));
+      log('link-local       ' + ac('\\b169\\.254\\.'));
+      log('metadata         ' + ac('169\\.254\\.169\\.254|100\\.100\\.100\\.200|192\\.0\\.0\\.192'));
+      log('ip:port          ' + ac('\\b\\d{1,3}(\\.\\d{1,3}){3}:\\d{1,5}'));
+      log('url-with-ip      ' + ac('https?://\\d{1,3}(\\.\\d{1,3}){3}'));
+      log('ipv6             ' + ac('([a-fA-F0-9]{1,4}:){7}'));
+      log('cidr             ' + ac('\\b\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}\\b'));
+      log('mac              ' + ac('([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}'));
+      log('');
+
+      prog('harvesting domains against tld corpus');
+      await tick();
+      log('[5] domains');
+      var doms = new Set(), dm;
+      DOM_RE.lastIndex = 0;
+      while ((dm = DOM_RE.exec(all)) !== null && doms.size < 60000) {
+        var host = dm[0].toLowerCase(), tld = host.slice(host.lastIndexOf('.') + 1);
+        if (TLD.has(tld)) doms.add(host);
+        if (dm[0] === '') DOM_RE.lastIndex++;
+      }
+      log(Array.from(doms).sort().join('\n') || '(none)');
+      log('');
+
+      prog('matching extension patterns');
+      await tick();
+      log('[6] extension hits');
+      var extMap = Object.create(null), extTotal = 0, em;
+      EXT_RE.lastIndex = 0;
+      while ((em = EXT_RE.exec(all)) !== null) {
+        var ek = em[1].toLowerCase();
+        extMap[ek] = (extMap[ek] || 0) + 1;
+        extTotal++;
+        if (em[0] === '') EXT_RE.lastIndex++;
+      }
+      log(rank(extMap, 300).join('\n') || '(none)');
+      log('');
+      log('[6b] extensions ranked');
+      log(rank(extMap, 300).join('\n') || '(none)');
+      log('');
+      log('[6c] double extensions');
+      var dbl = new Set(), d2;
+      DBL_RE.lastIndex = 0;
+      while ((d2 = DBL_RE.exec(all)) !== null) { dbl.add(d2[0].replace(/\s+/g, '').toLowerCase()); if (d2[0] === '') DBL_RE.lastIndex++; }
+      log(Array.from(dbl).sort().join('\n') || '(none)');
+      log('');
+
+      prog('validating ips');
+      await tick();
+      log('[7] validated IPs');
+      var seenIp = new Set(), vre = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g, vm;
+      while ((vm = vre.exec(all)) !== null) {
+        var ip = vm[0];
+        if (seenIp.has(ip) || !isV4(ip)) continue;
+        seenIp.add(ip);
+        log(ip + ' ' + classify(ip));
+        if (seenIp.size > 5000) break;
+      }
+      if (!seenIp.size) log('(none)');
+      log('');
+
+      prog('structural key audit');
+      await tick();
+      log('[8] structural counts');
+      var KEYS = ['JS','JavaScript','OpenAction','AA','Launch','EmbeddedFile','RichMedia','XFA','AcroForm','SubmitForm','ObjStm','Encrypt','URI'];
+      for (var ki = 0; ki < KEYS.length; ki++) {
+        var cnt = rawPdf.split('/' + KEYS[ki]).length - 1;
+        log('/' + KEYS[ki].padEnd(13, ' ') + ' ' + cnt);
+      }
+      log('[8b] embedded names');
+      var en = new Set(), enm;
+      EMB_RE.lastIndex = 0;
+      while ((enm = EMB_RE.exec(all)) !== null && en.size < 3000) { en.add(enm[0]); if (enm[0] === '') EMB_RE.lastIndex++; }
+      log(Array.from(en).sort().join('\n') || '(none)');
+      log('[8c] UTF-16 payload head');
+      log(harvest16(buf, false, 6).join('\n').slice(0, 4000) || '(none)');
+      log('');
+
+      prog('qr payloads');
+      await tick();
+      log('[9] qr');
+      log('(no in-page decoder - zbarimg / ZXing not bundled)');
+      log('');
+
+      prog('scoring');
+      await tick();
+      var checks = [
+        ['JS', (rawPdf.split('/JS').length - 1)],
+        ['OpenAction', (rawPdf.split('/OpenAction').length - 1)],
+        ['Launch', (rawPdf.split('/Launch').length - 1)],
+        ['EmbeddedFile', (rawPdf.split('/EmbeddedFile').length - 1)],
+        ['RichMedia', (rawPdf.split('/RichMedia').length - 1)],
+        ['XFA', (rawPdf.split('/XFA').length - 1)],
+        ['SubmitForm', (rawPdf.split('/SubmitForm').length - 1)],
+        ['ObjStm', (rawPdf.split('/ObjStm').length - 1)],
+        ['Encrypt', (rawPdf.split('/Encrypt').length - 1)]
+      ];
+      var pass = 0, fails = [];
+      for (var c = 0; c < checks.length; c++) {
+        if (checks[c][1] > 0) pass++; else fails.push(checks[c][0]);
+      }
+      var publicIp = 0, ipv;
+      var vre2 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
+      while ((ipv = vre2.exec(all)) !== null) { if (isV4(ipv[0]) && classify(ipv[0]) === 'PUBLIC') { publicIp = 1; break; } }
+      if (publicIp) pass++; else fails.push('public IPs');
+      var PCT = Math.round(pass * 100 / 10);
+
+      var risky = 0;
+      for (var re2 = 0; re2 < RISKY.length; re2++) risky += (extMap[RISKY[re2]] || 0);
+      var EPCT = extTotal > 0 ? Math.round(risky * 100 / extTotal) : 0;
+
+      prog('writing report');
+      await tick();
+      log('');
+      log('================ SUMMARY ================');
+      log('checks passed     : ' + pass + '/10 (' + PCT + '%)');
+      log('failed checks     : ' + (fails.length ? fails.join(' ') : 'none'));
+      log('patterns loaded   : ' + (LITERALS.length + TLD.size + 65535 + REGEXES.length + IPRE.length + EXT.length));
+      log('ip shapes found   : ' + ipTotal);
+      log('domains found     : ' + doms.size);
+      log('extension hits    : ' + extTotal);
+      log('risky ext share   : ' + EPCT + '% (' + risky + ' of ' + extTotal + ')');
+      log('=========================================');
+
+      prog('complete');
+      render(pass, PCT, EPCT, extTotal, doms.size, ipTotal);
+    } catch (err) {
+      log('');
+      log('ERROR: ' + (err && err.message ? err.message : err));
+      render(0, 0, 0, 0, 0, 0, true);
+    } finally {
+      running = false;
+    }
+  }
+
+  function render(pass, PCT, EPCT, extTotal, doms, ips, failed) {
+    var body = REPORT.join('\n');
+    var pre = $('report');
+    pre.textContent = body;
+    pre.style.display = 'block';
+
+    var stats = $('stats');
+    stats.innerHTML = '';
+    stats.style.display = 'flex';
+    function chip(txt, cls) {
+      var d = document.createElement('span');
+      d.className = 'chip' + (cls ? ' ' + cls : '');
+      d.textContent = txt;
+      stats.appendChild(d);
+    }
+    chip(failed ? 'scan failed' : 'scan complete', failed ? 'hi' : 'ok');
+    chip('checks ' + pass + '/10');
+    chip('score ' + PCT + '%', PCT >= 60 ? 'hi' : '');
+    chip('ext hits ' + extTotal);
+    chip('risky share ' + EPCT + '%', EPCT >= 40 ? 'hi' : '');
+    chip('domains ' + doms);
+    chip('ip shapes ' + ips);
+
+    $('actions').style.display = 'flex';
+    $('dl').onclick = function () {
+      var blob = new Blob([body], { type: 'text/plain;charset=utf-8' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'scan_report_' + Date.now() + '.txt';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+    };
+    $('cp').onclick = function () {
+      navigator.clipboard.writeText(body).then(function () {
+        $('cp').textContent = 'copied';
+        setTimeout(function () { $('cp').textContent = 'copy report'; }, 1200);
+      });
+    };
+  }
+
+  /* ================= wiring ================= */
+  drop.onclick = function () { fileInput.click(); };
+  fileInput.onchange = function (e) { if (e.target.files[0]) run(e.target.files[0]); };
+  drop.addEventListener('dragover', function (e) { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
+  drop.addEventListener('drop', function (e) {
+    e.preventDefault();
+    drop.classList.remove('over');
+    if (e.dataTransfer.files[0]) run(e.dataTransfer.files[0]);
+  });
+  $('clear').onclick = function () {
+    if (running) return;
+    REPORT = []; STEP = 0;
+    $('report').textContent = ''; $('report').style.display = 'none';
+    $('prog').style.display = 'none'; $('stats').style.display = 'none';
+    $('actions').style.display = 'none';
+    fileInput.value = '';
+  };
+})();
+</script>
+</body>
+</html>
